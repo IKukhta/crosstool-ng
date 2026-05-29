@@ -1,0 +1,72 @@
+From: Ivan Kukhta <ivan.kukhta@acronis.com>
+Subject: [PATCH] libstdc++: add -nostdinc++ to src/c++23 AM_CXXFLAGS
+
+Backport of the PR libstdc++/100017 fix pattern (originally landed for
+src/c++17/ in gcc 11, commit 4fde88e5dd152fe866a97b12e0f8229970d15cb3,
+Jonathan Wakely 2022) to the new src/c++23/ subdir that gcc 16
+introduced for the C++23 `std` / `std.compat` modules.
+
+Without -nostdinc++ in AM_CXXFLAGS the just-installed cross g++
+driver -- invoked from the toplevel canadian-cross libstdc++ build via
+the CXX_FOR_TARGET fallback path in gcc/Makefile.tpl -- consults its
+own installed libstdc++ headers (the ones shipped inside the
+build->target compiler's sysroot) before the in-build libstdc++-v3
+wrappers.  The shipped wrappers and the in-build wrappers share
+`#ifndef _GLIBCXX_FENV_H` guards, so the `#include_next <fenv.h>` chain
+in the build-tree <fenv.h> collapses on the installed copy's guard and
+never reaches the libc <fenv.h> -- yielding
+`'fenv_t' has not been declared in '::'` at the build-tree fenv.h
+wrapper, which cascades into `'feclearexcept' has not been declared
+in 'std'` in the fmodules compile of libmodulesconvenience.la.  The
+upstream-shipped
+"silent stub" fallback (introduced by PR libstdc++/124268, commit
+9d02b118ee10, 2026-04-17) hides this by truncating std.cc to one byte
+and installing that into the sysroot -- see the companion patch
+0025-libstdc++-no-truncate-std-cc-on-fail.
+
+-nostdinc++ tells the driver to ignore its installed C++ header search
+path entirely so the in-build libstdc++-v3 wrappers are the only ones
+the preprocessor sees.  The PR100017 fix did exactly this for the
+src/c++17/ subdir; the c++23 module subdir was not added to the
+treatment when it landed in gcc 16, which is what triggers this bug.
+
+This patch is necessary on its own -- the canadian-cross libstdc++
+compile succeeds once it is in place, so the truncation fallback is
+never entered.  The companion no-truncate patch (0025) is retained as
+belt-and-braces protection against any future code path that fails the
+module compile for an unrelated reason, so a 1-byte std.cc is never
+installed again.
+
+When upstream eventually folds this into libstdc++-v3/src/c++23/
+themselves (likely in a gcc 16.x.y point release), the hunk will
+fuzz-apply or hard-fail; drop the patch at that point.
+
+References:
+- GCC PR libstdc++/100017
+  https://gcc.gnu.org/bugzilla/show_bug.cgi?id=100017
+- gcc-mirror/gcc commit 4fde88e5dd152fe866a97b12e0f8229970d15cb3
+  (src/c++17/Makefile.am: pass -nostdinc++ to AM_CXXFLAGS)
+- Companion truncation-guard patch: 0025-libstdc++-no-truncate-std-cc-on-fail
+
+--- a/libstdc++-v3/src/c++23/Makefile.am
++++ b/libstdc++-v3/src/c++23/Makefile.am
+@@ -133,7 +133,7 @@
+ # OPTIMIZE_CXXFLAGS on the compile line so that -O2 can be overridden
+ # as the occasion calls for it.
+ AM_CXXFLAGS = \
+-	-std=gnu++23 \
++	-std=gnu++23 -nostdinc++ \
+ 	$(glibcxx_lt_pic_flag) $(glibcxx_compiler_shared_flag) \
+ 	$(XTEMPLATE_FLAGS) $(VTV_CXXFLAGS) \
+ 	$(WARN_CXXFLAGS) $(OPTIMIZE_CXXFLAGS) $(CONFIG_CXXFLAGS) \
+--- a/libstdc++-v3/src/c++23/Makefile.in
++++ b/libstdc++-v3/src/c++23/Makefile.in
+@@ -492,7 +492,7 @@
+ # OPTIMIZE_CXXFLAGS on the compile line so that -O2 can be overridden
+ # as the occasion calls for it.
+ AM_CXXFLAGS = \
+-	-std=gnu++23 \
++	-std=gnu++23 -nostdinc++ \
+ 	$(glibcxx_lt_pic_flag) $(glibcxx_compiler_shared_flag) \
+ 	$(XTEMPLATE_FLAGS) $(VTV_CXXFLAGS) \
+ 	$(WARN_CXXFLAGS) $(OPTIMIZE_CXXFLAGS) $(CONFIG_CXXFLAGS) \

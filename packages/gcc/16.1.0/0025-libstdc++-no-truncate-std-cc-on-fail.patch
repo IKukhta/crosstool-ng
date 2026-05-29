@@ -1,0 +1,201 @@
+From: Ivan Kukhta <ivan.kukhta@acronis.com>
+Subject: [PATCH] libstdc++: do not truncate installed std.cc on module compile failure
+
+Upstream PR libstdc++/124268 (commit 9d02b118ee10, jwakely, 2026-04-17)
+added a recipe to libstdc++-v3/src/c++23/Makefile.am that, when the
+C++23 std or std.compat module fails to compile for
+libmodulesconvenience.la, overwrites the on-disk std.cc /
+std.compat.cc with a single newline (`echo > $<.tmp && mv $<.tmp $<`)
+and retries.  The retry succeeds trivially, libstdc++.{so,a} still
+links (without the module-init function), and the build keeps going.
+
+The problem is that those very files are *also* installed as headers
+via $(includebits_DATA) into <sysroot>/include/c++/<ver>/bits/std.cc
+and bits/std.compat.cc.  So when the fallback fires, the 1-byte stub
+is what ends up in the sysroot and `import std;` is broken for every
+user of the toolchain.
+
+This bites canadian-cross (host != build, e.g. host=mingw,
+target=Linux) builds deterministically: the libstdc++ configured
+against the host compiler emits, at make time,
+`std.cc:3823:14: error: 'feclearexcept' has not been declared in
+'std'` because of a sysroot-resolution divergence between configure
+(probes the installed sysroot) and compile (sees a different libc
+header set), so the precompiled-module import of <cfenv> does not
+re-export the fenv names.  The upstream truncation kicks in, the
+"empty" std.cc is recompiled to satisfy the link, and that 1-byte
+file is then installed under bits/.  Native builds, which do not hit
+the sysroot divergence, are unaffected (they install the full source).
+
+The companion patch 0024-libstdc++-c++23-nostdinc actually fixes the
+root cause of the canadian compile failure (PR100017 backport), so on
+a clean build the fallback path is never entered.  This patch is the
+belt-and-braces guard: even if a future build hits a NEW module
+compile failure for any reason, correct source files are still
+installed for downstream consumers, never a 1-byte stub.
+
+Fix: keep upstream behaviour of letting the build complete when the
+std module fails to compile, but write the empty stub to a *separate*
+throw-away file (named after the target, e.g. std.lo.fallback.cc) and
+direct libtool / g++ output via `-o $@`.  Libtool's compile mode
+derives both the `.lo` wrapper and the inner `.libs/*.o` from the
+`-o` argument, so no rename dance is needed; the artifact names come
+out exactly as the original rule demanded.  The on-disk std.cc and
+std.compat.cc are never mutated, so install-includebitsDATA copies
+the full source into bits/ as upstream intends.
+
+Per-target stub filenames (std.lo.fallback.cc vs std.o.fallback.cc
+vs std.compat.lo.fallback.cc vs std.compat.o.fallback.cc) eliminate
+a latent race under `make -j`, where std.lo and std.o could both be
+in the fallback path simultaneously and re-truncate a shared stub
+between another rule's open() and read().
+
+The existing upstream `clean-local:` rule (Makefile.am:65,
+Makefile.in:873) already lists `std.cc std.compat.cc gcm.cache`; it is
+extended with the four fallback stubs instead of redeclaring a second
+`clean-local:` target (which would either silently override or trigger
+an automake warning).
+
+Side effects:
+- libstdc++.{so,a} content on the failure path is identical to
+  upstream (the std-module initialization function is still missing
+  from libmodulesconvenience.la).  Consumers that rely on module-init
+  side effects at static-init time see the same behaviour as on stock
+  upstream; this patch does not regress that.
+- On the success path the recipes are unchanged (the `if !` first
+  attempt succeeds and the fallback is never entered).
+- $(includebits_DATA) now reliably installs the genuine concatenation
+  of std.cc.in + std-clib.cc.in (resp. std.compat.cc.in +
+  std-clib.cc.in), so `import std;` works for downstream users -
+  they compile the module with their own compiler.
+- Future gcc updates that change the fallback shape will need the
+  patch re-applied; the patch is intentionally local to the four
+  module rules in libstdc++-v3/src/c++23/Makefile.{am,in} and the
+  existing clean-local rule.
+
+References:
+- GCC PR libstdc++/124268
+- gcc-mirror/gcc commit 9d02b118ee10 (2026-04-17, Jonathan Wakely)
+- Companion root-cause patch: 0024-libstdc++-c++23-nostdinc
+- Related upstream follow-up: PR libstdc++/125460 (freestanding
+  std.cc compile failure)
+--- a/libstdc++-v3/src/c++23/Makefile.am
++++ b/libstdc++-v3/src/c++23/Makefile.am
+@@ -63,7 +63,8 @@
+ all-local: stamp-module-manifest stamp-modules-bits
+
+ clean-local:
+-	rm -rf stamp* libstdc++.modules.json std.cc std.compat.cc gcm.cache
++	rm -rf stamp* libstdc++.modules.json std.cc std.compat.cc gcm.cache \
++	  std.lo.fallback.cc std.o.fallback.cc std.compat.lo.fallback.cc std.compat.o.fallback.cc
+
+ headers =
+
+@@ -102,31 +103,39 @@
+ 	if ! $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $< ; then \
+ 	  echo "Cannot compile std module" >&2; \
+ 	  echo "Module initialization function will be missing" >&2; \
+-	  echo > $<.tmp && mv $<.tmp $< && \
+-	  $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $< ; \
++	  : > $@.fallback.cc && \
++	  $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $@.fallback.cc -o $@ ; \
+ 	fi
+ std.o: std.cc
+ 	if ! $(CXXCOMPILE) $(MODULES_FLAGS) -c $< ; then \
+ 	  echo "Cannot compile std module" >&2; \
+ 	  echo "Module initialization function will be missing" >&2; \
+-	  echo > $<.tmp && mv $<.tmp $< && \
+-	  $(CXXCOMPILE) $(MODULES_FLAGS) -c $< ; \
++	  : > $@.fallback.cc && \
++	  $(CXXCOMPILE) $(MODULES_FLAGS) -c $@.fallback.cc -o $@ ; \
+ 	fi
+ std.compat.lo: std.compat.cc std.lo
+ 	if ! $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $< ; then \
+ 	  echo "Cannot compile std.compat module" >&2; \
+ 	  echo "Module initialization function will be missing" >&2; \
+-	  echo > $<.tmp && mv $<.tmp $< && \
+-	  $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $< ; \
++	  : > $@.fallback.cc && \
++	  $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $@.fallback.cc -o $@ ; \
+ 	fi
+ std.compat.o: std.compat.cc std.o
+ 	if ! $(CXXCOMPILE) $(MODULES_FLAGS) -c $< ; then \
+ 	  echo "Cannot compile std.compat module" >&2; \
+ 	  echo "Module initialization function will be missing" >&2; \
+-	  echo > $<.tmp && mv $<.tmp $< && \
+-	  $(CXXCOMPILE) $(MODULES_FLAGS) -c $< ; \
++	  : > $@.fallback.cc && \
++	  $(CXXCOMPILE) $(MODULES_FLAGS) -c $@.fallback.cc -o $@ ; \
+ 	fi
+
++# Note: on compile failure the recipes above stage an empty translation
++# unit in <target>.fallback.cc (per-target name avoids -j races between
++# std.lo and std.o, std.compat.lo and std.compat.o) and compile that
++# stub via -o $@ so libtool/g++ emit the requested artifact name
++# directly.  The on-disk std.cc / std.compat.cc -- also installed via
++# $(includebits_DATA) into <target>/include/c++/<ver>/bits/ -- are
++# NEVER truncated.  See clean-local above for stub cleanup.
++
+ # AM_CXXFLAGS needs to be in each subdirectory so that it can be
+ # modified in a per-library or per-sub-library way.  Need to manually
+ # set this option because CONFIG_CXXFLAGS has to be after
+--- a/libstdc++-v3/src/c++23/Makefile.in
++++ b/libstdc++-v3/src/c++23/Makefile.in
+@@ -871,7 +871,8 @@
+ all-local: stamp-module-manifest stamp-modules-bits
+
+ clean-local:
+-	rm -rf stamp* libstdc++.modules.json std.cc std.compat.cc gcm.cache
++	rm -rf stamp* libstdc++.modules.json std.cc std.compat.cc gcm.cache \
++	  std.lo.fallback.cc std.o.fallback.cc std.compat.lo.fallback.cc std.compat.o.fallback.cc
+
+ vpath % $(top_srcdir)/src/c++23
+
+@@ -886,31 +887,39 @@
+ 	if ! $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $< ; then \
+ 	  echo "Cannot compile std module" >&2; \
+ 	  echo "Module initialization function will be missing" >&2; \
+-	  echo > $<.tmp && mv $<.tmp $< && \
+-	  $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $< ; \
++	  : > $@.fallback.cc && \
++	  $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $@.fallback.cc -o $@ ; \
+ 	fi
+ std.o: std.cc
+ 	if ! $(CXXCOMPILE) $(MODULES_FLAGS) -c $< ; then \
+ 	  echo "Cannot compile std module" >&2; \
+ 	  echo "Module initialization function will be missing" >&2; \
+-	  echo > $<.tmp && mv $<.tmp $< && \
+-	  $(CXXCOMPILE) $(MODULES_FLAGS) -c $< ; \
++	  : > $@.fallback.cc && \
++	  $(CXXCOMPILE) $(MODULES_FLAGS) -c $@.fallback.cc -o $@ ; \
+ 	fi
+ std.compat.lo: std.compat.cc std.lo
+ 	if ! $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $< ; then \
+ 	  echo "Cannot compile std.compat module" >&2; \
+ 	  echo "Module initialization function will be missing" >&2; \
+-	  echo > $<.tmp && mv $<.tmp $< && \
+-	  $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $< ; \
++	  : > $@.fallback.cc && \
++	  $(LTCXXCOMPILE) $(MODULES_FLAGS) -c $@.fallback.cc -o $@ ; \
+ 	fi
+ std.compat.o: std.compat.cc std.o
+ 	if ! $(CXXCOMPILE) $(MODULES_FLAGS) -c $< ; then \
+ 	  echo "Cannot compile std.compat module" >&2; \
+ 	  echo "Module initialization function will be missing" >&2; \
+-	  echo > $<.tmp && mv $<.tmp $< && \
+-	  $(CXXCOMPILE) $(MODULES_FLAGS) -c $< ; \
++	  : > $@.fallback.cc && \
++	  $(CXXCOMPILE) $(MODULES_FLAGS) -c $@.fallback.cc -o $@ ; \
+ 	fi
+
++# Note: on compile failure the recipes above stage an empty translation
++# unit in <target>.fallback.cc (per-target name avoids -j races between
++# std.lo and std.o, std.compat.lo and std.compat.o) and compile that
++# stub via -o $@ so libtool/g++ emit the requested artifact name
++# directly.  The on-disk std.cc / std.compat.cc -- also installed via
++# $(includebits_DATA) into <target>/include/c++/<ver>/bits/ -- are
++# NEVER truncated.  See clean-local above for stub cleanup.
++
+ # Tell versions [3.59,3.63) of GNU make to not export all variables.
+ # Otherwise a system limit (for SysV at least) may be exceeded.
+ .NOEXPORT:
