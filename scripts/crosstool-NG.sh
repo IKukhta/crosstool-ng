@@ -346,7 +346,14 @@ if [ -z "${CT_RESTART}" ]; then
         CT_SanitizeVarDir CT_SYSROOT_DIR CT_DEBUGROOT_DIR CT_HEADERS_DIR
         CT_BINUTILS_SYSROOT_ARG="--with-sysroot=${CT_SYSROOT_DIR}"
         CT_CC_CORE_SYSROOT_ARG=("--with-sysroot=${CT_SYSROOT_DIR}")
-        CT_CC_SYSROOT_ARG=("--with-sysroot=${CT_SYSROOT_DIR}")
+        # --with-build-sysroot keeps the target-library configure/compile
+        # steps anchored to the canadian-output sysroot when the build-time
+        # cc driver was installed with a different sysroot (canadian cross:
+        # the build->target compiler from the earlier pass carries its own
+        # sysroot).  It is additive at configure time only: no effect on the
+        # installed compiler and a no-op when host == build (sysroots collapse
+        # to one path).
+        CT_CC_SYSROOT_ARG=("--with-sysroot=${CT_SYSROOT_DIR}" "--with-build-sysroot=${CT_SYSROOT_DIR}")
         # glibc's prefix must be exactly /usr, else --with-sysroot'd gcc will get
         # confused when $sysroot/usr/include is not present.
         # Note: --prefix=/usr is magic!
